@@ -32,10 +32,11 @@ services:
     env_file:
       - api/.env
     healthcheck:
-      test: [ "CMD", "curl", "-f", "http://localhost:8000/healthz" ]
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')" ]
       interval: 10s
-      timeout: 10s
+      timeout: 5s
       retries: 5
+      start_period: 120s
 
   web:
     build:
@@ -45,10 +46,13 @@ services:
     ports:
       - "3000:3000"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     healthcheck:
-      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')\"" ]
-      interval: 30s
-      timeout: 10s
-      retries: 10
+      test: [ "CMD", "curl", "-f", "http://localhost:3000" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
       start_period: 120s
+volumes:
+  hf_cache:
