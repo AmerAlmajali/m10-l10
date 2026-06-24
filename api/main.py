@@ -17,15 +17,26 @@ Discipline gates the autograder enforces:
 
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Must run before any os.getenv()/os.environ.get() calls below — loads
+# api/.env into the process environment. Anchored to this file's directory
+# so it works regardless of the cwd the app or pytest is launched from.
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 import spacy
 import weaviate
 
-
 from neo4j import GraphDatabase
+from passlib.context import CryptContext
 from sentence_transformers import SentenceTransformer
+
+from .auth import api_key_or_jwt, create_access_token, verify_jwt_admin_scope
 from .w9b_mapper.shapes import SUPPORTED_PATTERNS
 from .deps import get_embedder, get_generator, get_nlp, get_session, get_weaviate
 from .kg import UnsupportedQueryError, wrap_kg_query
@@ -45,34 +56,38 @@ from .models import (
 from .nlp import extract_entities
 from .rag import compose_rag
 
+# ── Dev user fixture ───────────────────────────────────────────────────────────
+# One hardcoded user for the stretch. Password is bcrypt-hashed at import time.
+# Production-grade user store is out of scope per the assignment spec.
+#
+# Defaults match one of the autograder's documented candidate fixtures
+# (admin/admin, demo/demo, stretch/stretch). Override via env vars for
+# local dev if you want different credentials — the autograder only
+# exercises the documented pairs, so don't set DEV_USERNAME/DEV_PASSWORD
+# in the CI environment unless you also update what the autograder expects.
+
+_pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+_DEV_USERNAME = os.getenv("DEV_USERNAME", "admin")
+_DEV_PASSWORD_HASH = _pwd_context.hash(os.getenv("DEV_PASSWORD", "admin")[:72])
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+# ── Lifespan ───────────────────────────────────────────────────────────────────
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Process-scoped resource setup and teardown.
-
-    On startup: open the Neo4j Bolt driver, construct the Weaviate
-    client, load the spaCy `en_core_web_sm` pipeline, and load the
-    flan-t5-base generator. Stash each on `app.state` so `Depends()`
-    helpers can resolve them.
-    """
-    # TODO: construct the five resources once and stash each on
-    #       `app.state` (see deps.py for the attribute names the
-    #       autograder pins):
-    #         - Neo4j Bolt driver — read the URI + credentials from
-    #           os.environ.
-    #         - Weaviate client — read WEAVIATE_URL from os.environ.
-    #         - spaCy pipeline — the `en_core_web_sm` model installed by
-    #           the Lab Dockerfile.
-    #         - flan-t5-base generator — load via the vendored helper in
-    #           `.m8_rag` (do NOT modify the m8_rag package).
-    #         - sentence-transformers embedder — load the same model
-    #           the seed used (`sentence-transformers/all-MiniLM-L6-v2`).
-    #           Required for the query-side embedding `/rag/answer`
-    #           needs to do, since the Weaviate class is
-    #           `vectorizer=none`.
-    # Then `yield` (so request handling can proceed), and on shutdown
-    # close the Neo4j driver.
-
+    """Process-scoped resource setup and teardown."""
     # Neo4j
     app.state.neo4j_driver = GraphDatabase.driver(
         os.environ.get("NEO4J_URI", "bolt://localhost:7687"),
@@ -86,6 +101,7 @@ async def lifespan(app: FastAPI):
     app.state.weaviate_client = weaviate.Client(
         os.environ.get("WEAVIATE_URL", "http://localhost:8080")
     )
+
     # spaCy
     app.state.nlp = spacy.load("en_core_web_sm")
 
@@ -97,16 +113,14 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown — close Neo4j driver
+    # Shutdown
     app.state.neo4j_driver.close()
 
 
+# ── App + CORS ─────────────────────────────────────────────────────────────────
+
 app = FastAPI(title="M10 Recipe Service", lifespan=lifespan)
 
-# TODO: register CORSMiddleware so the Next.js frontend can call the
-#       API from the browser. Allow the origin set by the WEB_ORIGIN
-#       env var (with a sensible localhost default for `npm run dev`).
-#       See the Reading's CORS section for the middleware arguments.
 WEB_ORIGIN = os.environ.get("WEB_ORIGIN", "http://localhost:3000")
 app.add_middleware(
     CORSMiddleware,
@@ -117,35 +131,69 @@ app.add_middleware(
 )
 
 
-@app.post("/extract", response_model=ExtractResponse)
-def extract(req: ExtractRequest, nlp=Depends(get_nlp)):
-    """Run spaCy NER on the input text; return entities ordered by `start`.
+# ── Auth endpoints ─────────────────────────────────────────────────────────────
 
-    Returns ExtractResponse with entities sorted by `start` ascending.
+
+@app.post("/auth/login", response_model=TokenResponse)
+def login(req: LoginRequest):
+    """Issue a JWT for valid username/password credentials.
+
+    The user store is a single hardcoded dev fixture (username from
+    DEV_USERNAME env var, password from DEV_PASSWORD env var; defaults
+    are admin/admin, one of the autograder's documented candidates).
+    Raises 401 on bad credentials.
     """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run NER via the helper in nlp.py, and return the
-    #       typed response.
+    username_match = req.username == _DEV_USERNAME
+    password_match = _pwd_context.verify(req.password[:72], _DEV_PASSWORD_HASH)
+
+    if not username_match or not password_match:
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    token = create_access_token(subject=req.username)
+    return TokenResponse(access_token=token)
+
+
+@app.get("/admin/echo")
+def admin_echo(payload: dict = Depends(verify_jwt_admin_scope)):
+    """Return the decoded JWT payload. Requires JWT only — no API-key fallback.
+
+    Contract enforced by verify_jwt_admin_scope:
+      - No credential at all          -> 401
+      - Valid API key, no JWT         -> 403 (valid credential, wrong scope)
+      - Invalid/expired JWT           -> 401
+      - Valid JWT                     -> 200, decoded payload returned
+    """
+    return payload
+
+
+# ── Lab endpoints (now require API-key OR JWT) ─────────────────────────────────
+
+
+@app.post("/extract", response_model=ExtractResponse)
+def extract(
+    req: ExtractRequest,
+    nlp=Depends(get_nlp),
+    _auth=Depends(api_key_or_jwt),
+):
+    """Run spaCy NER on the input text; return entities ordered by `start`."""
     entities = extract_entities(req.text, nlp)
     return ExtractResponse(entities=entities)
 
 
 @app.post("/kg/query", response_model=KGResponse)
-def kg_query(req: KGRequest, session=Depends(get_session)):
-    """Run the W9B mapper and execute the resulting Cypher.
-
-    Returns KGResponse(cypher=..., rows=[r.data() for r in session.run(...)], count=len(rows)).
-    UnsupportedQueryError → HTTPException(422, detail=UnsupportedQueryDetail(...).model_dump()).
-    """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run the W9B mapper via the helper in kg.py,
-    #       execute the cypher in a Neo4j session, materialize the rows,
-    #       and return the typed response. Convert UnsupportedQueryError
-    #       to a structured 422.
+def kg_query(
+    req: KGRequest,
+    session=Depends(get_session),
+    _auth=Depends(api_key_or_jwt),
+):
+    """Run the W9B mapper and execute the resulting Cypher."""
     try:
         cypher, params = wrap_kg_query(req.question)
     except UnsupportedQueryError:
-
         raise HTTPException(
             status_code=422,
             detail=UnsupportedQueryDetail(
@@ -165,17 +213,9 @@ def rag_answer(
     weaviate_client=Depends(get_weaviate),
     generator=Depends(get_generator),
     embedder=Depends(get_embedder),
+    _auth=Depends(api_key_or_jwt),
 ):
-    """Retrieve → assemble → generate → cite → grounding check.
-
-    Returns RAGResponse with citations populated when a grounded answer
-    is available, or the SENTINEL with empty citations when retrieval
-    or citation extraction fails.
-    """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run the RAG composition via the helper in rag.py
-    #       (passing the injected weaviate client and generator), and
-    #       return the typed response.
+    """Retrieve → assemble → generate → cite → grounding check."""
     result = compose_rag(
         question=req.question,
         embedder=embedder,
@@ -186,25 +226,18 @@ def rag_answer(
     return RAGResponse(**result)
 
 
+# ── Health endpoints (no auth required) ───────────────────────────────────────
+
+
 @app.get("/healthz", response_model=HealthResponse)
 def healthz():
     """Liveness probe. Must NOT touch Neo4j or Weaviate."""
-    # TODO: wire response_model on the decorator and return the typed
-    #       liveness response.
     return HealthResponse(status="ok")
 
 
 @app.get("/readyz")
 def readyz(session=Depends(get_session), weaviate_client=Depends(get_weaviate)):
-    """Readiness probe.
-
-    Returns 200 only if `RETURN 1` against Neo4j AND `client.is_ready()`
-    against Weaviate both succeed within 2 seconds. Otherwise 503 with
-    structured detail naming which backend failed.
-    """
-    # TODO: probe both backends within the 2-second budget, populate
-    #       the readiness detail, and raise an HTTP error with the
-    #       readiness detail if either probe fails.
+    """Readiness probe — probes Neo4j and Weaviate within 2 seconds."""
     neo4j_status = "ok"
     weaviate_status = "ok"
     failed = False

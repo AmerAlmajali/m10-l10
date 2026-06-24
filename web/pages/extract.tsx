@@ -1,9 +1,10 @@
 import { useState } from "react";
+import { useRouter } from "next/router";
 import { ExtractResponse } from "../lib/types";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { authFetch } from "../lib/api";
 
 export default function ExtractPage() {
+  const router = useRouter();
   const [text, setText] = useState("");
   const [result, setResult] = useState<ExtractResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -12,11 +13,18 @@ export default function ExtractPage() {
     setError(null);
     setResult(null);
     try {
-      const res = await fetch(`${API_URL}/extract`, {
+      const res = await authFetch("/extract", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text }),
       });
+      if (res.status === 401) {
+        router.push("/login");
+        return;
+      }
+      if (res.status === 403) {
+        setError("Insufficient scope — your credentials do not allow access to this resource.");
+        return;
+      }
       if (res.status === 422) {
         const data = await res.json();
         setError(`Validation error: ${JSON.stringify(data.detail)}`);

@@ -1,7 +1,7 @@
 import { useState } from "react";
+import { useRouter } from "next/router";
 import { RAGResponse } from "../lib/types";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { authFetch } from "../lib/api";
 
 function renderAnswerWithCitations(answer: string) {
   const parts = answer.split(/(\[\d+\])/g);
@@ -26,6 +26,7 @@ function renderAnswerWithCitations(answer: string) {
 }
 
 export default function RagPage() {
+  const router = useRouter();
   const [question, setQuestion] = useState("");
   const [result, setResult] = useState<RAGResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -36,11 +37,18 @@ export default function RagPage() {
     setResult(null);
     setLoading(true);
     try {
-      const res = await fetch(`${API_URL}/rag/answer`, {
+      const res = await authFetch("/rag/answer", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question, k: 4 }),
       });
+      if (res.status === 401) {
+        router.push("/login");
+        return;
+      }
+      if (res.status === 403) {
+        setError("Insufficient scope — your credentials do not allow access to this resource.");
+        return;
+      }
       if (res.status === 422) {
         const data = await res.json();
         setError(`Validation error: ${JSON.stringify(data.detail)}`);
